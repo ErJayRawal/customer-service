@@ -16,6 +16,10 @@ Authorization is enforced by the service that owns the resource. Customer Servic
 |---|---|---|
 | `GET` | `/api/v1/customers/me` | Retrieve the caller's profile; returns `404` until the profile is created |
 | `PUT` | `/api/v1/customers/me` | Create or update the caller's profile; returns `201` on creation and `200` on update |
+| `GET` | `/api/v1/customers/me/addresses` | List the caller's saved addresses |
+| `POST` | `/api/v1/customers/me/addresses` | Add a saved address; the first address becomes the default |
+| `PUT` | `/api/v1/customers/me/addresses/{addressId}` | Replace an address owned by the caller |
+| `DELETE` | `/api/v1/customers/me/addresses/{addressId}` | Delete an address owned by the caller; deleting the default promotes another saved address |
 
 Example request body:
 
@@ -26,11 +30,13 @@ Example request body:
 }
 ```
 
-The server derives ownership exclusively from the validated token claims. The request cannot choose a customer ID, issuer, or subject. Database uniqueness on `(issuer, subject)` prevents one identity from mapping to multiple customer records. A future customer merge or identity-linking flow must be an explicit, audited operation; this API never reassigns identities.
+The server derives ownership exclusively from the validated token claims. The request cannot choose a customer ID, issuer, or subject. Database uniqueness on `(issuer, subject)` prevents one identity from mapping to multiple customer records. Address operations require an existing profile, return only the caller's addresses, and allow at most 50 saved addresses per customer. Address country codes must be assigned ISO 3166-1 alpha-2 codes. A future customer merge or identity-linking flow must be an explicit, audited operation; this API never reassigns identities.
 
 ## Run and test locally
 
-Requirements: JDK 21, Maven Wrapper, and Docker Desktop. Dev Services starts PostgreSQL for local development; tests use an isolated in-memory H2 database while applying the same Flyway migration.
+Requirements: JDK 27, Maven Wrapper, and Docker Desktop. The container runs on Java 27; Maven continues compiling Java 21-compatible bytecode. Quarkus Dev Services starts PostgreSQL for local development and tests. Tests use a disposable PostgreSQL database named `customer_service_test`, separate from the persistent platform database.
+
+The JVM container starts with an initial heap target of 10% and a maximum heap of 50% of its container memory limit. The Kubernetes deployment requests 256 MiB and limits the service to 512 MiB; review live usage under representative load before lowering those values further.
 
 ```powershell
 .\mvnw.cmd test
@@ -45,7 +51,7 @@ Configure OIDC discovery with `OIDC_AUTH_SERVER_URL`, the JWKS endpoint path wit
 
 ## Deploy to Docker Desktop Kubernetes
 
-This local setup uses a dedicated PostgreSQL StatefulSet and PVC in the shared `e-commerce-platform` namespace. It is a single-node development deployment, not a highly available production setup. Create the local database Secret once without committing credentials:
+This local setup uses a dedicated PostgreSQL StatefulSet and PVC in the `customer-service` namespace. It is a single-node development deployment, not a highly available production setup. NetworkPolicies deny ingress and egress by default, then permit gateway traffic, this service's database, Keycloak, and cluster DNS. NetworkPolicies require a policy-capable CNI such as Calico; Minikube's default bridge CNI does not enforce them. Create the local database Secret once without committing credentials:
 
 ```powershell
 $passwordFile = [System.IO.Path]::GetTempFileName()
@@ -53,8 +59,8 @@ try {
   $bytes = New-Object byte[] 32
   [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
   [System.IO.File]::WriteAllText($passwordFile, [Convert]::ToBase64String($bytes))
-  kubectl create namespace e-commerce-platform --dry-run=client -o yaml | kubectl apply -f -
-  kubectl create secret generic customer-db-credentials --namespace e-commerce-platform `
+  kubectl create namespace customer-service --dry-run=client -o yaml | kubectl apply -f -
+  kubectl create secret generic customer-db-credentials --namespace customer-service `
     --from-literal=username=customer_service --from-file=password=$passwordFile
 }
 finally {
@@ -67,16 +73,38 @@ Build and deploy the independent service:
 
 ```powershell
 .\mvnw.cmd verify
-docker build -f src/main/docker/Dockerfile.jvm -t customer-service:local .
+docker build -f src/main/docker/Dockerfile.jvm -t customer-service:local-java27 .
+minikube image load customer-service:local-java27
 kubectl apply -k k8s
-kubectl rollout status statefulset/customer-postgres --namespace e-commerce-platform
-kubectl rollout status deployment/customer-service --namespace e-commerce-platform
-kubectl port-forward service/customer-service 8090:80 --namespace e-commerce-platform
+kubectl rollout status statefulset/customer-postgres --namespace customer-service
+kubectl rollout status deployment/customer-service --namespace customer-service
+kubectl port-forward service/customer-service 8090:80 --namespace customer-service
 ```
 
-Customer Service is available at `http://localhost:8090`. It discovers Keycloak inside the shared namespace; the required external token issuer remains `http://localhost:8180/realms/orders`. The deployment expects the Keycloak access token to contain the `customer-service` audience.
+Customer Service is available at `http://localhost:8090`. The existing Order Service Swagger UI is available at `http://localhost:8080/q/swagger-ui/` while its port-forward is running. Start both port-forwards to load and try the Customer Service API from its Customer Service selector. Customer Service OpenAPI is available at `http://localhost:8090/q/openapi`. It discovers Keycloak at `keycloak.identity.svc.cluster.local`; the required external token issuer remains `http://localhost:8180/realms/orders`. The deployment expects the Keycloak access token to contain the `customer-service` audience.
 
 The local Keycloak development client issues both the `order-service` and `customer-service` audiences so its tokens can be used with either API. The realm import configures both audience mappers for fresh deployments; when updating an existing realm, add the `customer-service` audience mapper through Keycloak's Admin Console or Admin REST API because realm imports do not reconcile persisted realms. Keep the two service repositories independent; the Customer Service UUID mapping is not yet wired into Order Service, which continues using its current customer identifier until a coordinated migration is designed and tested.
+
+The Customer OpenAPI document sets its local API server to `http://localhost:8090`; set `CUSTOMER_SERVICE_BASE_URL` to the browser-reachable Customer Service URL when hosting the Swagger UI elsewhere. The Customer Service CORS allow-list defaults to the local Order Service Swagger UI origin (`http://localhost:8080`); set `SWAGGER_UI_ORIGIN` to the UI origin when it is hosted elsewhere.
+
+To connect a local PostgreSQL client to the persistent Customer Service database, forward its port and read the password from the Kubernetes Secret in your local PowerShell session:
+
+```powershell
+kubectl port-forward service/customer-postgres 5433:5432 --namespace customer-service
+# In a second terminal:
+$dbPassword = kubectl get secret customer-db-credentials --namespace customer-service -o jsonpath='{.data.password}'
+$dbPassword = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($dbPassword))
+```
+
+Use host `localhost`, port `5433`, database `customers`, username `customer_service`, and the password in `$dbPassword`. The JDBC URL is `jdbc:postgresql://localhost:5433/customers`. Keep the port-forward running while connected, and clear the local variable when finished with `Remove-Variable dbPassword`.
+
+Run the end-to-end live API checks while the Customer Service and Keycloak port-forwards are running:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\integration\CustomerService-OidcSmokeTest.ps1
+```
+
+The script creates temporary Keycloak identities and Customer Service records, tests authenticated profile/address behavior and edge cases, then removes the temporary records.
 
 ## Data ownership and integration boundary
 
